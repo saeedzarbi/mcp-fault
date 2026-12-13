@@ -1,0 +1,106 @@
+"""mcp-fault CLI."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import sys
+
+if sys.platform == "win32":
+    asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
+from dataclasses import asdict
+
+from mcp_fault.config import ConfigError, validate_yaml_path
+from mcp_fault.proxy_stdio import StdioFaultProxy
+from mcp_fault.report import (
+    analyze_trace,
+    ci_failures,
+    format_markdown,
+    format_text,
+)
+
+
+def _split_upstream_argv(argv: list[str]) -> tuple[list[str], list[str] | None]:
+    """Strip `proxy ... -- upstream...` tail before argparse runs."""
+    if not argv or argv[0] != "proxy" or "--" not in argv:
+        return argv, None
+    idx = argv.index("--")
+    return argv[:idx], argv[idx + 1 :]
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv_full = list(argv) if argv is not None else sys.argv[1:]
+    parse_argv, upstream_cmd = _split_upstream_argv(argv_full)
+
+    parser = argparse.ArgumentParser(prog="mcp-fault", description="MCP fault-injection proxy")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    proxy_p = sub.add_parser(
+        "proxy",
+        help="Run stdio fault proxy in front of an upstream MCP server",
+    )
+    proxy_p.add_argument("--config", "-c", required=True, help="Fault policy YAML path")
+    proxy_p.add_argument("--trace", "-t", default=None, help="Append trace events to JSONL file")
+
+    report_p = sub.add_parser("report", help="Analyze a trace.jsonl for resilience signals")
+    report_p.add_argument("trace", help="Trace JSONL path")
+    report_p.add_argument("--format", choices=["text", "json", "markdown"], default="text")
+    report_p.add_argument("--max-retries", type=int, default=3)
+    report_p.add_argument("--fail-on-loop", action="store_true")
+    report_p.add_argument("--fail-on-duplicate-side-effect", action="store_true")
+
+    validate_p = sub.add_parser("validate", help="Validate a fault policy YAML file")
+    validate_p.add_argument("config", help="Fault policy YAML path")
+
+    args = parser.parse_args(parse_argv)
+
+    if args.command == "validate":
+        try:
+            cfg = validate_yaml_path(args.config)
+        except ConfigError as e:
+            print(f"invalid config: {e}", file=sys.stderr)
+            return 1
+        print(f"OK: {len(cfg.rules)} rule(s), seed={cfg.seed}")
+        return 0
+
+    if args.command == "report":
+        analysis = analyze_trace(args.trace, max_retries=args.max_retries)
+        if args.format == "text":
+            sys.stdout.write(format_text(analysis, args.max_retries))
+        elif args.format == "markdown":
+            sys.stdout.write(format_markdown(analysis, args.max_retries))
+        else:
+            json.dump(asdict(analysis), sys.stdout, indent=2)
+            sys.stdout.write("\n")
+
+        reasons = ci_failures(
+            analysis,
+            fail_on_loop=args.fail_on_loop,
+            fail_on_duplicate_side_effect=args.fail_on_duplicate_side_effect,
+            max_retries=args.max_retries,
+        )
+        return 1 if reasons else 0
+
+    if args.command == "proxy":
+        try:
+            config = validate_yaml_path(args.config)
+        except ConfigError as e:
+            print(f"invalid config: {e}", file=sys.stderr)
+            return 1
+        rest = upstream_cmd or []
+        if not rest:
+            print("proxy requires upstream command after --", file=sys.stderr)
+            return 2
+        proxy = StdioFaultProxy(config=config, upstream_cmd=rest, trace_path=args.trace)
+        try:
+            asyncio.run(proxy.run())
+        except KeyboardInterrupt:
+            return 130
+        return 0
+
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

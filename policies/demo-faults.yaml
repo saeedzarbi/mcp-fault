@@ -1,0 +1,39 @@
+# mcp-fault demo policy — reproducible chaos with seed=42
+version: "0.1"
+seed: 42
+
+rules:
+  # Slow down the first tools/list (tests client timeouts / caching)
+  - name: list-latency-first-call
+    fault: latency
+    delay_ms: 100
+    jitter_ms: 20
+    match:
+      method: tools/list
+    on_call: 1
+
+  # Fail search_docs once with a JSON-RPC error (no upstream call)
+  - name: search-docs-error
+    fault: jsonrpc_error
+    code: -32050
+    message: "injected policy fault: search temporarily unavailable"
+    match:
+      method: tools/call
+      tool_name: search_docs
+    on_call: 1
+
+  # Drop create_ticket response after upstream executes (idempotency test)
+  - name: ticket-drop-after-exec
+    fault: drop_after_exec
+    match:
+      method: tools/call
+      tool_name: create_ticket
+    on_call: 1
+
+  # Mutate tools/list schema on every 2nd list call
+  - name: list-schema-drift
+    fault: schema_drift
+    drift_mode: add_field
+    match:
+      method: tools/list
+    every_n: 2
