@@ -18,15 +18,20 @@ Sample report output from the naive (retrying) run:
 ```text
 mcp-fault trace report
 ========================
-Total requests:        6
-Fault injections:      1
-tools/call requests:   4
+Total requests:        4
+Fault injections:      2
+tools/call requests:   2
 drop_after_exec drops: 1
 error responses:       0
 Side-effect tools:     create_ticket
+Upstream latency p50:  0.52 ms
+Upstream latency p95:  403.86 ms
+
+Retry loops detected:
+  - create_ticket (6b0005d1d7ba…): 2 calls
 
 Duplicate side effects:
-  - create_ticket (a1b2c3d4e5f6…): N=2 executions, M=1 responses seen, gap=0.412s
+  - create_ticket (6b0005d1d7ba…): N=2 executions, M=1 responses seen, gap=2.010s
 ```
 
 Exit codes: `0` pass, `1` gate violation (only when `--fail-*` flags are set), `2` usage/IO error or `--fail-on-duplicate-side-effect` with no known side-effect tools.
