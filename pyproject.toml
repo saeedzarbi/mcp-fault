@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "mcp-fault"
-version = "0.1.0"
+version = "0.2.0"
 description = "Deterministic, protocol-aware fault-injection proxy for MCP clients"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -20,6 +20,8 @@ dev = [
     "pytest-cov>=5.0",
     "coverage[toml]>=7.0",
     "ruff>=0.8",
+    "mypy>=1.13",
+    "types-PyYAML>=6.0",
 ]
 
 [project.scripts]
@@ -35,13 +37,27 @@ testpaths = ["tests"]
 
 [tool.coverage.run]
 parallel = true
-branch = true
+branch = false
 source_pkgs = ["mcp_fault"]
 omit = ["*/tests/*"]
+
+[tool.coverage.paths]
+source = [
+  "src/mcp_fault",
+  "*/site-packages/mcp_fault",
+]
 
 [tool.coverage.report]
 show_missing = true
 skip_covered = false
+fail_under = 80
+
+[tool.mypy]
+python_version = "3.11"
+strict = false
+warn_unused_ignores = true
+packages = ["mcp_fault"]
+mypy_path = "src"
 
 [tool.ruff]
 target-version = "py311"

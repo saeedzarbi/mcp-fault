@@ -1,6 +1,8 @@
 # mcp-fault demo policy — reproducible chaos with seed=42
-version: "0.1"
+version: "0.2"
 seed: 42
+side_effect_tools:
+  - create_ticket
 
 rules:
   # Slow down the first tools/list (tests client timeouts / caching)
@@ -25,6 +27,7 @@ rules:
   # Drop create_ticket response after upstream executes (idempotency test)
   - name: ticket-drop-after-exec
     fault: drop_after_exec
+    mode: drop
     match:
       method: tools/call
       tool_name: create_ticket

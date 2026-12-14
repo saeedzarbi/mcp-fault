@@ -151,7 +151,13 @@ def main() -> int:
 
         print("Naive last response:", json.dumps(naive_resp)[:200])
         print("\n--- report (naive trace, fail on duplicate) ---")
-        naive_flags = ["--fail-on-duplicate-side-effect", "--max-retries", "1"]
+        naive_flags = [
+            "--fail-on-duplicate-side-effect",
+            "--side-effect-tools",
+            "create_ticket",
+            "--max-retries",
+            "1",
+        ]
         rc_naive = run_report(naive_trace, naive_flags)
         print(f"exit code: {rc_naive} (expect 1 = duplicate side effect detected)\n")
 
@@ -166,9 +172,18 @@ def main() -> int:
         proc2.wait(timeout=5)
         print("Resilient response:", json.dumps(resilient_resp)[:200])
         print("\n--- report (resilient trace, fail on duplicate) ---")
-        resilient_flags = ["--fail-on-duplicate-side-effect", "--max-retries", "1"]
-        rc_ok = run_report(resilient_trace, resilient_flags)
-        print(f"exit code: {rc_ok} (expect 0 = no duplicate re-execution)")
+        resilient_flags = [
+            "--fail-on-duplicate-side-effect",
+            "--side-effect-tools",
+            "create_ticket",
+            "--max-retries",
+            "1",
+        ]
+        rc_resilient = run_report(resilient_trace, resilient_flags)
+        print(f"exit code: {rc_resilient} (expect 0 = no duplicate re-execution)")
+
+        assert rc_naive == 1, f"naive client should fail gate, got {rc_naive}"
+        assert rc_resilient == 0, f"resilient client should pass gate, got {rc_resilient}"
 
     return 0
 

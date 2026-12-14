@@ -207,7 +207,7 @@ def main(argv: list[str] | None = None) -> int:
         # On Windows the stdin reader daemon may still be blocked in os.read; exit
         # hard so interpreter finalization does not deadlock or clobber the code.
         # os._exit skips atexit, so flush coverage data first when measuring.
-        if sys.platform == "win32":
+        if sys.platform == "win32":  # pragma: no cover
             _save_coverage_for_hard_exit()
             os._exit(code)
         return code

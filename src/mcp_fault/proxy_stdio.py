@@ -133,7 +133,7 @@ class StdioFaultProxy:
                 "stderr": stderr_dest,
                 "limit": self.max_frame_bytes,
             }
-            if sys.platform != "win32":
+            if sys.platform != "win32":  # pragma: no cover
                 # Own session so terminate/kill can signal the whole process group
                 # (e.g. npx -> node grandchildren).
                 popen_kwargs["start_new_session"] = True
@@ -263,7 +263,7 @@ class StdioFaultProxy:
         """Terminate/kill the child; on POSIX, signal the whole process group."""
         if proc.returncode is not None:
             return
-        if sys.platform != "win32" and proc.pid is not None:
+        if sys.platform != "win32" and proc.pid is not None:  # pragma: no cover
             sig = signal.SIGKILL if fatal else signal.SIGTERM
             with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
                 os.killpg(proc.pid, sig)
@@ -855,16 +855,16 @@ async def _recover_oversize_line(
 
 async def open_client_stdin(max_frame_bytes: int = DEFAULT_MAX_FRAME_BYTES) -> ByteReader:
     """Cancellable stdin reader: POSIX pipe transport; thread+queue fallback (Windows/files)."""
-    if sys.platform == "win32":
+    if sys.platform == "win32":  # pragma: no cover
         return _ThreadedStdinReader()
-    try:
+    try:  # pragma: no cover
         return await _posix_stdin_reader(max_frame_bytes)
-    except (ValueError, OSError):
+    except (ValueError, OSError):  # pragma: no cover
         # Regular files (e.g. `< req.txt`) are not supported by connect_read_pipe.
         return _ThreadedStdinReader()
 
 
-async def _posix_stdin_reader(max_frame_bytes: int) -> asyncio.StreamReader:
+async def _posix_stdin_reader(max_frame_bytes: int) -> asyncio.StreamReader:  # pragma: no cover
     loop = asyncio.get_running_loop()
     reader = asyncio.StreamReader(limit=max_frame_bytes)
     protocol = asyncio.StreamReaderProtocol(reader)

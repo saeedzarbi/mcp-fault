@@ -1,80 +1,113 @@
 # mcp-fault
 
-Lightweight, deterministic, protocol-aware fault-injection proxy for testing MCP (Model Context Protocol) client and agent resilience in local dev and CI.
+**Your agent retried a call whose response was lost, and the side effect happened twice.**
 
-`mcp-fault` sits between your MCP client and a real upstream MCP server on **stdio** (newline-delimited JSON-RPC 2.0). It forwards traffic transparently, injects configurable faults, and writes a structured `trace.jsonl` for analysis.
+`mcp-fault` is a stdio JSON-RPC fault-injection proxy for MCP servers. It sits between your client and a real upstream server, injects deterministic faults (dropped replies, timeouts, latency, schema drift), and writes a `trace.jsonl` you can gate in CI — so you catch duplicate side effects before production does.
 
-## Quick start
+## Quick start (demo client — does not hang)
 
 ```bash
 pip install -e ".[dev]"
 
-# Proxy demo server with demo faults + trace
-mcp-fault proxy --config policies/demo-faults.yaml --trace trace.jsonl -- \
-  python examples/demo_mcp_server.py
-
-# Validate policy
-mcp-fault validate policies/demo-faults.yaml
-
-# Analyze trace (CI gates)
-mcp-fault report trace.jsonl --fail-on-duplicate-side-effect --max-retries 3
-```
-
-Run the end-to-end demo (naive vs resilient client):
-
-```bash
+# End-to-end: naive client fails the duplicate gate; resilient client passes
 python examples/demo_client.py
 ```
 
-## Fault catalog
+That script wraps `examples/demo_mcp_server.py` with `policies/demo-faults.yaml`, runs a naive retrier and a resilient single-shot client, then asserts report exit codes `1` and `0`.
 
-| Fault | When it applies | Effect |
-|--------|-----------------|--------|
-| `latency` | Request or response | Adds `delay_ms` (+ optional `jitter_ms`) |
-| `timeout` | Request or response | Hangs / drops reply |
-| `jsonrpc_error` | Request | Returns JSON-RPC error without calling upstream |
-| `malformed_json` | Request or response | Emits truncated/invalid JSON frame |
-| `drop_after_exec` | `tools/call` response | Forwards call, upstream runs, response dropped |
-| `schema_drift` | `tools/list` / `tools/call` result | Mutates schema or result shape |
-| `oversized_output` | Response | Inflates payload to `size_kb` |
-
-## Policy example (`policies/demo-faults.yaml`)
-
-```yaml
-version: "0.1"
-seed: 42
-rules:
-  - name: ticket-drop-after-exec
-    fault: drop_after_exec
-    match:
-      method: tools/call
-      tool_name: create_ticket
-    on_call: 1
-```
-
-### Triggers (deterministic)
-
-- `on_call: N` — fire on the Nth matching call
-- `every_n: N` — fire every Nth match
-- `probability: 0.0–1.0` — seeded pseudo-random (`seed` per rule or global)
-
-## CI usage
+Manual proxy + report:
 
 ```bash
+mcp-fault proxy --config policies/demo-faults.yaml --trace trace.jsonl -- \
+  python examples/demo_mcp_server.py
+
+# In another terminal, drive the proxy with any MCP client, then:
 mcp-fault report trace.jsonl \
-  --format text \
-  --max-retries 3 \
-  --fail-on-loop \
+  --side-effect-tools create_ticket \
   --fail-on-duplicate-side-effect
 ```
 
-Exit code `1` when assertions fail (retry storms, duplicate side effects after `drop_after_exec`, or calls exceeding `--max-retries`).
+## Sample `report` output
+
+```text
+mcp-fault trace report
+========================
+Total requests:        6
+Fault injections:      1
+tools/call requests:   4
+drop_after_exec drops: 1
+error responses:       0
+
+Duplicate side effects:
+  - create_ticket (a1b2c3d4e5f6…): N=2 executions, M=1 responses seen, gap=0.412s
+```
+
+Exit codes: `0` pass, `1` gate violation (only when `--fail-*` flags are set), `2` usage/IO error.
+
+## Wrap a real server (Cursor / Claude Desktop)
+
+```json
+{
+  "mcpServers": {
+    "tickets-under-fault": {
+      "command": "mcp-fault",
+      "args": [
+        "proxy",
+        "--config",
+        "/absolute/path/to/policies/demo-faults.yaml",
+        "--trace",
+        "/absolute/path/to/trace.jsonl",
+        "--side-effect-tools",
+        "create_ticket",
+        "--",
+        "npx",
+        "-y",
+        "@modelcontextprotocol/server-everything"
+      ]
+    }
+  }
+}
+```
+
+Replace the command after `--` with your real MCP server. Determinism: **same `--seed` / policy seed + same request order ⇒ same faults.**
+
+## Fault catalog
+
+| Fault | Default phase | Effect |
+|--------|---------------|--------|
+| `latency` | response | Adds `delay_ms` (+ optional `jitter_ms`) |
+| `timeout` | request | Never forwards; waits `timeout_ms` (default 30000); optional `respond_error` |
+| `jsonrpc_error` | request | Returns JSON-RPC error without calling upstream |
+| `malformed_json` | response | Truncates the real response frame (keeps id) |
+| `drop_after_exec` | response | Upstream runs; then `mode: drop\|error\|disconnect` |
+| `schema_drift` | response | Mutates schema or result shape |
+| `oversized_output` | response | Inflates payload to `size_kb` |
+
+Policy version `"0.1"` or `"0.2"`; see `policies/demo-faults.yaml`.
+
+## GitHub Actions gate (copy-paste)
+
+```yaml
+- name: mcp-fault duplicate side-effect gate
+  run: |
+    pip install mcp-fault
+    # After your agent/integration run produced trace.jsonl:
+    mcp-fault report trace.jsonl \
+      --side-effect-tools create_ticket,send_email \
+      --fail-on-duplicate-side-effect \
+      --fail-on-loop \
+      --max-retries 3
+```
 
 ## Development
 
 ```bash
+pip install -e ".[dev]"
 ruff check .
-pytest -q
+ruff format --check .
+mypy src
+pytest --cov=mcp_fault --cov-fail-under=80 -q
+python examples/demo_client.py
 ```
 
 ## License
