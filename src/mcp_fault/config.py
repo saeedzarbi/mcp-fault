@@ -129,9 +129,11 @@ def _parse_rule(raw: Any) -> FaultRule:
     if not name or not isinstance(name, str):
         raise ConfigError("rule requires non-empty name")
     fault_str = raw.get("fault")
+    if not isinstance(fault_str, str):
+        raise ConfigError(f"rule '{name}': unknown fault type {fault_str!r}")
     try:
         fault = FaultType(fault_str)
-    except (ValueError, TypeError) as e:
+    except ValueError as e:
         raise ConfigError(f"rule '{name}': unknown fault type {fault_str!r}") from e
 
     match_raw = raw.get("match") or {}

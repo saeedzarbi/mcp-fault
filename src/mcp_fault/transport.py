@@ -11,12 +11,10 @@ class FrameCodec(ABC):
     """Encode/decode MCP JSON-RPC frames on a byte stream."""
 
     @abstractmethod
-    def encode(self, message: dict[str, Any]) -> bytes:
-        ...
+    def encode(self, message: dict[str, Any]) -> bytes: ...
 
     @abstractmethod
-    def decode_line(self, line: bytes) -> dict[str, Any]:
-        ...
+    def decode_line(self, line: bytes) -> dict[str, Any]: ...
 
 
 class NdjsonFrameCodec(FrameCodec):

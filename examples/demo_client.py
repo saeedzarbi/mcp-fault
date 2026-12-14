@@ -94,9 +94,7 @@ def handshake(session: McpSession) -> None:
             "clientInfo": {"name": "demo-client", "version": "0.1"},
         },
     )
-    session.stdin.write(
-        b'{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}\n'
-    )
+    session.stdin.write(b'{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}\n')
     session.stdin.flush()
 
 

@@ -5,14 +5,12 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import sys
-
-if sys.platform == "win32":
-    asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
 from dataclasses import asdict
 
 from mcp_fault.config import ConfigError, validate_yaml_path
-from mcp_fault.proxy_stdio import StdioFaultProxy
+from mcp_fault.proxy_stdio import DEFAULT_MAX_FRAME_BYTES, StdioFaultProxy
 from mcp_fault.report import (
     analyze_trace,
     ci_failures,
@@ -42,6 +40,17 @@ def main(argv: list[str] | None = None) -> int:
     )
     proxy_p.add_argument("--config", "-c", required=True, help="Fault policy YAML path")
     proxy_p.add_argument("--trace", "-t", default=None, help="Append trace events to JSONL file")
+    proxy_p.add_argument(
+        "--max-frame-bytes",
+        type=int,
+        default=DEFAULT_MAX_FRAME_BYTES,
+        help="Max NDJSON frame size for subprocess streams (default: 64 MiB)",
+    )
+    proxy_p.add_argument(
+        "--quiet-server-stderr",
+        action="store_true",
+        help="Drop upstream server stderr instead of passing it through",
+    )
 
     report_p = sub.add_parser("report", help="Analyze a trace.jsonl for resilience signals")
     report_p.add_argument("trace", help="Trace JSONL path")
@@ -92,12 +101,29 @@ def main(argv: list[str] | None = None) -> int:
         if not rest:
             print("proxy requires upstream command after --", file=sys.stderr)
             return 2
-        proxy = StdioFaultProxy(config=config, upstream_cmd=rest, trace_path=args.trace)
+        if args.max_frame_bytes < 1:
+            print("--max-frame-bytes must be >= 1", file=sys.stderr)
+            return 2
+
+        async def _run_proxy() -> int:
+            proxy = StdioFaultProxy(
+                config=config,
+                upstream_cmd=rest,
+                trace_path=args.trace,
+                max_frame_bytes=args.max_frame_bytes,
+                quiet_server_stderr=args.quiet_server_stderr,
+            )
+            return await proxy.run()
+
         try:
-            asyncio.run(proxy.run())
+            code = asyncio.run(_run_proxy())
         except KeyboardInterrupt:
             return 130
-        return 0
+        # On Windows the stdin reader daemon may still be blocked in os.read; exit
+        # hard so interpreter finalization does not deadlock or clobber the code.
+        if sys.platform == "win32":
+            os._exit(code)
+        return code
 
     return 2
 
