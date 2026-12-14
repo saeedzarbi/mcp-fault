@@ -4,6 +4,8 @@
 
 `mcp-fault` is a stdio JSON-RPC fault-injection proxy for MCP servers. It sits between your client and a real upstream server, injects deterministic faults (dropped replies, timeouts, latency, schema drift), and writes a `trace.jsonl` you can gate in CI — so you catch duplicate side effects before production does.
 
+![mcp-fault flow: client → proxy faults → upstream → report gate](mcp-fault-flow-v2.gif)
+
 ## Quick start
 
 ```bash
