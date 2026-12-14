@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import signal
+import stat
 import sys
 import threading
 import time
@@ -119,6 +120,7 @@ class StdioFaultProxy:
             seed=self.config.seed,
             policy_sha256=policy_sha,
             argv=self.argv or list(sys.argv),
+            side_effect_tools=sorted(self._side_effects),
         )
         proc: asyncio.subprocess.Process | None = None
         signaled = False
@@ -251,23 +253,39 @@ class StdioFaultProxy:
 
     async def _reap_child(self, proc: asyncio.subprocess.Process, *, grace: float) -> int:
         """Wait for the child to exit after pumps have finished; then escalate."""
-        if proc.returncode is not None:
-            return int(proc.returncode)
         await self._close_upstream_stdin(proc)
-        try:
-            return int(await asyncio.wait_for(proc.wait(), timeout=grace))
-        except TimeoutError:
-            return await self._ensure_child_gone(proc)
+        if proc.returncode is None:
+            try:
+                code = int(await asyncio.wait_for(proc.wait(), timeout=grace))
+            except TimeoutError:
+                return await self._ensure_child_gone(proc)
+        else:
+            code = int(proc.returncode)
+        # Even after a clean parent exit, signal the process group so grandchildren die.
+        self._signal_process_group(proc, fatal=False, force_group=True)
+        return code
 
-    def _signal_process_group(self, proc: asyncio.subprocess.Process, *, fatal: bool) -> None:
-        """Terminate/kill the child; on POSIX, signal the whole process group."""
-        if proc.returncode is not None:
-            return
-        if sys.platform != "win32" and proc.pid is not None:  # pragma: no cover
+    def _signal_process_group(
+        self,
+        proc: asyncio.subprocess.Process,
+        *,
+        fatal: bool,
+        force_group: bool = False,
+    ) -> None:
+        """Terminate/kill the child; on POSIX, signal the whole process group.
+
+        ``force_group`` is used after a clean parent exit so grandchildren still
+        receive a group signal even when ``proc.returncode`` is already set.
+        """
+        if sys.platform != "win32" and proc.pid is not None:
             sig = signal.SIGKILL if fatal else signal.SIGTERM
             with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
                 os.killpg(proc.pid, sig)
+            if force_group or proc.returncode is not None:
                 return
+            return
+        if proc.returncode is not None:
+            return
         with contextlib.suppress(ProcessLookupError):
             if fatal:
                 proc.kill()
@@ -782,12 +800,13 @@ class StdioFaultProxy:
                 self._side_effects.add(name)
                 auto_marked.append(name)
         if auto_marked:
+            resolved = sorted(self._side_effects)
             self.trace.write(
                 TraceEvent.now(
                     "upstream_to_client",
                     method="tools/list",
                     event="auto_side_effect_tools",
-                    detail={"tools": auto_marked},
+                    detail={"tools": auto_marked, "side_effect_tools": resolved},
                 )
             )
 
@@ -853,18 +872,32 @@ async def _recover_oversize_line(
             return bytes(buf)
 
 
+def stdin_is_pipe_or_socket(fd: int | None = None) -> bool:
+    """True when stdin is a FIFO/pipe or socket (safe for connect_read_pipe)."""
+    try:
+        fileno = sys.stdin.fileno() if fd is None else fd
+        mode = os.fstat(fileno).st_mode
+    except (OSError, ValueError, AttributeError):
+        return False
+    return bool(stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode))
+
+
 async def open_client_stdin(max_frame_bytes: int = DEFAULT_MAX_FRAME_BYTES) -> ByteReader:
-    """Cancellable stdin reader: POSIX pipe transport; thread+queue fallback (Windows/files)."""
-    if sys.platform == "win32":  # pragma: no cover
+    """Cancellable stdin reader: POSIX pipe transport; thread+queue fallback otherwise.
+
+    ``/dev/null``, regular files, and Windows consoles are not reliable with
+    ``connect_read_pipe`` (registration can fail asynchronously), so we probe the
+    fd mode first and fall back to the threaded reader.
+    """
+    if sys.platform == "win32" or not stdin_is_pipe_or_socket():
         return _ThreadedStdinReader()
-    try:  # pragma: no cover
+    try:
         return await _posix_stdin_reader(max_frame_bytes)
-    except (ValueError, OSError):  # pragma: no cover
-        # Regular files (e.g. `< req.txt`) are not supported by connect_read_pipe.
+    except (ValueError, OSError):
         return _ThreadedStdinReader()
 
 
-async def _posix_stdin_reader(max_frame_bytes: int) -> asyncio.StreamReader:  # pragma: no cover
+async def _posix_stdin_reader(max_frame_bytes: int) -> asyncio.StreamReader:
     loop = asyncio.get_running_loop()
     reader = asyncio.StreamReader(limit=max_frame_bytes)
     protocol = asyncio.StreamReaderProtocol(reader)

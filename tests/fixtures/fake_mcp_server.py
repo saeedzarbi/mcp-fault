@@ -48,6 +48,10 @@ def tools_list() -> dict[str, Any]:
                     "properties": {"title": {"type": "string"}},
                     "required": ["title"],
                 },
+                "annotations": {
+                    "readOnlyHint": False,
+                    "idempotentHint": False,
+                },
             },
         ]
     }

@@ -22,10 +22,16 @@ mcp-fault proxy --config policies/demo-faults.yaml --trace trace.jsonl -- \
   python examples/demo_mcp_server.py
 
 # In another terminal, drive the proxy with any MCP client, then:
-mcp-fault report trace.jsonl \
-  --side-effect-tools create_ticket \
-  --fail-on-duplicate-side-effect
+mcp-fault report trace.jsonl --fail-on-duplicate-side-effect
 ```
+
+Side-effect tool names are resolved from (in combination):
+
+1. `side_effect_tools:` in the policy YAML (written into `session_start`)
+2. Proxy `--auto-side-effect-tools` (tools/list annotations: `readOnlyHint: false` and not idempotent)
+3. Report `--side-effect-tools` (CLI override / merge)
+
+With a policy that already lists `create_ticket`, the report gate needs no extra flags.
 
 ## Sample `report` output
 
@@ -37,12 +43,13 @@ Fault injections:      1
 tools/call requests:   4
 drop_after_exec drops: 1
 error responses:       0
+Side-effect tools:     create_ticket
 
 Duplicate side effects:
   - create_ticket (a1b2c3d4e5f6…): N=2 executions, M=1 responses seen, gap=0.412s
 ```
 
-Exit codes: `0` pass, `1` gate violation (only when `--fail-*` flags are set), `2` usage/IO error.
+Exit codes: `0` pass, `1` gate violation (only when `--fail-*` flags are set), `2` usage/IO error or `--fail-on-duplicate-side-effect` with no known side-effect tools.
 
 ## Wrap a real server (Cursor / Claude Desktop)
 
@@ -93,10 +100,11 @@ Policy version `"0.1"` or `"0.2"`; see `policies/demo-faults.yaml`.
     pip install mcp-fault
     # After your agent/integration run produced trace.jsonl:
     mcp-fault report trace.jsonl \
-      --side-effect-tools create_ticket,send_email \
       --fail-on-duplicate-side-effect \
       --fail-on-loop \
       --max-retries 3
+    # Optional if the policy/proxy did not declare tools:
+    #   --side-effect-tools create_ticket,send_email
 ```
 
 ## Development

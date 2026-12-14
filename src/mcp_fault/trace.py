@@ -68,6 +68,7 @@ class TraceWriter:
         seed: int | None = None,
         policy_sha256: str | None = None,
         argv: list[str] | None = None,
+        side_effect_tools: list[str] | None = None,
     ) -> None:
         if not self._path:
             return
@@ -82,6 +83,7 @@ class TraceWriter:
             "policy_sha256": policy_sha256,
             "version": __version__,
             "argv": argv or [],
+            "side_effect_tools": list(side_effect_tools or []),
             "ts": time.time(),
         }
         fh.write(json.dumps(start, default=str) + "\n")

@@ -4,8 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
-import warnings
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +33,7 @@ class TraceAnalysis:
     retry_loops: list[dict[str, Any]] = field(default_factory=list)
     duplicate_side_effects: list[dict[str, Any]] = field(default_factory=list)
     session_ids: list[str] = field(default_factory=list)
+    side_effect_tools: list[str] = field(default_factory=list)
 
 
 def load_trace_events(path: str | Path) -> list[dict[str, Any]]:
@@ -49,13 +49,16 @@ def load_trace_events(path: str | Path) -> list[dict[str, Any]]:
         try:
             events.append(json.loads(line))
         except json.JSONDecodeError as e:
-            warnings.warn(
-                f"skipping corrupt trace line {lineno}: {e}",
-                UserWarning,
-                stacklevel=2,
-            )
             print(f"warning: skipping corrupt trace line {lineno}: {e}", file=sys.stderr)
     return events
+
+
+def _add_side_effect_names(target: set[str], names: Any) -> None:
+    if not isinstance(names, list):
+        return
+    for name in names:
+        if isinstance(name, str) and name:
+            target.add(name)
 
 
 def analyze_trace(
@@ -67,21 +70,58 @@ def analyze_trace(
 ) -> TraceAnalysis:
     events = load_trace_events(path)
     analysis = TraceAnalysis()
-    side_effects = set(side_effect_tools or [])
+    # CLI flags merge with per-session tools discovered from the trace.
+    cli_side = set(side_effect_tools or [])
+    session_side: dict[str, set[str]] = {}
+    current_session: str | None = None
+    # Fallback bucket for events/traces without session_start.
+    default_side = set(cli_side)
 
-    # Per (tool, args_hash): whether an earlier upstream execution had a lost/faulted response.
-    tainted: dict[tuple[str, str], dict[str, Any]] = {}
+    # Per (session, tool, args_hash): earlier upstream execution lost/faulted its response.
+    tainted: dict[tuple[str, str, str], dict[str, Any]] = {}
+
+    def side_effects_for(session_id: str | None) -> set[str]:
+        if session_id and session_id in session_side:
+            return session_side[session_id]
+        return default_side
 
     for ev in events:
         if ev.get("event") == "session_start":
             sid = ev.get("session_id")
-            if isinstance(sid, str) and sid not in analysis.session_ids:
-                analysis.session_ids.append(sid)
+            if isinstance(sid, str):
+                current_session = sid
+                if sid not in analysis.session_ids:
+                    analysis.session_ids.append(sid)
+                bucket = set(cli_side)
+                _add_side_effect_names(bucket, ev.get("side_effect_tools") or [])
+                session_side[sid] = bucket
+                default_side |= bucket
+            continue
+
+        if ev.get("event") == "auto_side_effect_tools":
+            sid = ev.get("session_id")
+            if isinstance(sid, str):
+                current_session = sid
+            detail = ev.get("detail") or {}
+            if current_session:
+                bucket = session_side.setdefault(current_session, set(cli_side))
+            else:
+                bucket = default_side
+            _add_side_effect_names(bucket, detail.get("tools") or ev.get("side_effect_tools"))
+            _add_side_effect_names(bucket, detail.get("side_effect_tools"))
+            default_side |= bucket
             continue
 
         direction = ev.get("direction")
         event_type = ev.get("event", "frame")
         ts = float(ev.get("timestamp") or ev.get("ts") or 0.0)
+        sid = ev.get("session_id")
+        if isinstance(sid, str):
+            current_session = sid
+        else:
+            sid = current_session
+        side_effects = side_effects_for(sid if isinstance(sid, str) else None)
+        session_key = sid if isinstance(sid, str) else ""
 
         if direction == "client_to_upstream" and event_type in ("request", "notification"):
             if event_type == "request":
@@ -114,6 +154,7 @@ def analyze_trace(
             tool = ev.get("tool_name") or ""
             ah = ev.get("args_hash") or ""
             key = (tool, ah)
+            taint_key = (session_key, tool, ah)
             injected = ev.get("injected_fault")
             detail = ev.get("detail") or {}
 
@@ -132,22 +173,22 @@ def analyze_trace(
                 )
 
             # Count client-visible responses before duplicate detection on the same event.
+            is_errorish = False
             if event_type == "response_sent" and tool_stats is not None:
                 tool_stats.client_responses += 1
-                if (
+                is_errorish = bool(
                     detail.get("error")
                     or detail.get("jsonrpc_error")
                     or detail.get("upstream_result") == "error"
                     or injected == "jsonrpc_error"
-                ):
+                )
+                if is_errorish:
                     analysis.error_responses += 1
-                    if tool in side_effects and ev.get("upstream_executed"):
-                        tainted[key] = {"ts": ts, "event": event_type}
 
             if ev.get("upstream_executed") and tool_stats is not None:
                 tool_stats.upstream_executed_count += 1
-                if tool in side_effects and key in tainted:
-                    prev = tainted[key]
+                if tool in side_effects and taint_key in tainted:
+                    prev = tainted[taint_key]
                     gap = ts - float(prev.get("ts") or ts)
                     analysis.duplicate_side_effects.append(
                         {
@@ -160,16 +201,30 @@ def analyze_trace(
                         }
                     )
                 if tool in side_effects and lost_after_exec:
-                    tainted[key] = {"ts": ts, "event": event_type}
+                    tainted[taint_key] = {"ts": ts, "event": event_type}
+                elif (
+                    tool in side_effects
+                    and event_type == "response_sent"
+                    and not is_errorish
+                    and taint_key in tainted
+                ):
+                    # Successful client-visible response clears the taint so a later
+                    # legitimate repeat is not flagged as a duplicate side effect.
+                    del tainted[taint_key]
+                elif (
+                    tool in side_effects
+                    and event_type == "response_sent"
+                    and is_errorish
+                    and ev.get("upstream_executed")
+                ):
+                    tainted[taint_key] = {"ts": ts, "event": event_type}
 
     # retry_loop: same (tool, args_hash) repeated > max_retries within window after fault/error
     for (tool, ah), stats in analysis.by_tool_args.items():
         if stats.call_count <= max_retries:
             continue
-        # Find a window where call_count exceeds max_retries
         stamps = sorted(t for t in stats.timestamps if t)
         if len(stamps) <= max_retries:
-            # No timestamps (legacy traces): treat total overage as a loop
             if stats.call_count > max_retries:
                 analysis.retry_loops.append(
                     {
@@ -180,7 +235,6 @@ def analyze_trace(
                     }
                 )
             continue
-        # Sliding window
         left = 0
         for right, t in enumerate(stamps):
             while t - stamps[left] > retry_window_s and left < right:
@@ -198,7 +252,26 @@ def analyze_trace(
                 )
                 break
 
+    merged: set[str] = set(cli_side)
+    for tools in session_side.values():
+        merged |= tools
+    merged |= default_side
+    analysis.side_effect_tools = sorted(merged)
     return analysis
+
+
+def analysis_to_jsonable(analysis: TraceAnalysis) -> dict[str, Any]:
+    """Convert TraceAnalysis to a JSON-serializable dict (tuple keys → strings)."""
+    raw = asdict(analysis)
+    by_tool = raw.pop("by_tool_args", {})
+    serialized: dict[str, Any] = {}
+    for key, stats in by_tool.items():
+        if isinstance(key, tuple) and len(key) == 2:
+            serialized[f"{key[0]}|{key[1]}"] = stats
+        else:
+            serialized[str(key)] = stats
+    raw["by_tool_args"] = serialized
+    return raw
 
 
 def percentile(values: list[float], p: float) -> float | None:
@@ -214,6 +287,7 @@ def percentile(values: list[float], p: float) -> float | None:
 
 
 def format_text(analysis: TraceAnalysis, max_retries: int) -> str:
+    del max_retries
     lines = [
         "mcp-fault trace report",
         "========================",
@@ -223,6 +297,8 @@ def format_text(analysis: TraceAnalysis, max_retries: int) -> str:
         f"drop_after_exec drops: {analysis.drop_after_exec_events}",
         f"error responses:       {analysis.error_responses}",
     ]
+    if analysis.side_effect_tools:
+        lines.append(f"Side-effect tools:     {', '.join(analysis.side_effect_tools)}")
     p50 = percentile(analysis.latencies_ms, 0.5)
     p95 = percentile(analysis.latencies_ms, 0.95)
     if p50 is not None:
@@ -257,6 +333,7 @@ def format_text(analysis: TraceAnalysis, max_retries: int) -> str:
 
 
 def format_markdown(analysis: TraceAnalysis, max_retries: int) -> str:
+    del max_retries
     p50 = percentile(analysis.latencies_ms, 0.5)
     p95 = percentile(analysis.latencies_ms, 0.95)
     md = [
@@ -270,6 +347,8 @@ def format_markdown(analysis: TraceAnalysis, max_retries: int) -> str:
         f"| drop_after_exec | {analysis.drop_after_exec_events} |",
         f"| error responses | {analysis.error_responses} |",
     ]
+    if analysis.side_effect_tools:
+        md.append(f"| Side-effect tools | {', '.join(analysis.side_effect_tools)} |")
     if p50 is not None:
         md.append(f"| Latency p50 (ms) | {p50:.2f} |")
     if p95 is not None:
@@ -296,7 +375,7 @@ def ci_failures(
     max_retries: int = 3,
 ) -> list[str]:
     """Return failure reasons only for explicitly enabled gates."""
-    del max_retries  # reserved for message context; gates are flag-driven only
+    del max_retries
     reasons: list[str] = []
     if fail_on_loop and analysis.retry_loops:
         reasons.append(f"retry loops detected ({len(analysis.retry_loops)})")

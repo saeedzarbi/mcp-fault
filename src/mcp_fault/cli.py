@@ -8,12 +8,12 @@ import json
 import os
 import shutil
 import sys
-from dataclasses import asdict
 from pathlib import Path
 
 from mcp_fault.config import ConfigError, emit_deprecation_warnings, validate_yaml_path
 from mcp_fault.proxy_stdio import DEFAULT_MAX_FRAME_BYTES, StdioFaultProxy
 from mcp_fault.report import (
+    analysis_to_jsonable,
     analyze_trace,
     ci_failures,
     format_markdown,
@@ -158,8 +158,18 @@ def main(argv: list[str] | None = None) -> int:
         elif args.format == "markdown":
             sys.stdout.write(format_markdown(analysis, args.max_retries))
         else:
-            json.dump(asdict(analysis), sys.stdout, indent=2, default=str)
+            json.dump(analysis_to_jsonable(analysis), sys.stdout, indent=2)
             sys.stdout.write("\n")
+
+        if args.fail_on_duplicate_side_effect and not analysis.side_effect_tools:
+            print(
+                "error: --fail-on-duplicate-side-effect set but no side-effect tools "
+                "are known for this trace (declare side_effect_tools in the policy, "
+                "run the proxy with --auto-side-effect-tools, or pass "
+                "--side-effect-tools to report)",
+                file=sys.stderr,
+            )
+            return 2
 
         reasons = ci_failures(
             analysis,

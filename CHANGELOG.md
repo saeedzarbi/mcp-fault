@@ -16,7 +16,7 @@
 - `malformed_json` truncates the real response (keeps id); deterministic per-rule counters; `--seed` override.
 - Trace overwrite by default (`--append` opt-in); `session_start` + `session_id` on every event.
 - `side_effect_tools` / `--side-effect-tools` / `--auto-side-effect-tools`.
-- Report: duplicate side effects only for side-effecting tools after lost responses; retry loops; exit 0/1/2.
+- Report: merge side-effect tools from `session_start` / auto-detect / CLI; clear taint after success; JSON keys as `tool|args_hash`; exit 2 if `--fail-on-duplicate-side-effect` with no known tools.
 - Stricter validation (unknown keys, duplicate names, regex errors); `validate` exits 2 on error.
 
 ### Packaging
