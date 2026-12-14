@@ -1,4 +1,10 @@
-"""Deterministic fault decision engine."""
+"""Deterministic fault decision engine.
+
+Determinism guarantee: the same policy seed (or ``--seed`` override) plus the same
+ordered sequence of matching requests yields the same fault decisions. Each matching
+rule advances its own counter on every match (not only when that rule fires), so
+later rules see a stable match index independent of which earlier rule won.
+"""
 
 from __future__ import annotations
 
@@ -8,7 +14,14 @@ import random
 from dataclasses import dataclass, field
 from typing import Any
 
-from mcp_fault.config import FaultConfig, FaultRule, FaultType, MatchSpec
+from mcp_fault.config import (
+    DEFAULT_PHASE,
+    FaultConfig,
+    FaultPhase,
+    FaultRule,
+    FaultType,
+    MatchSpec,
+)
 
 
 @dataclass
@@ -75,20 +88,22 @@ class FaultEngine:
         return True
 
     def evaluate(self, ctx: RpcContext) -> FaultDecision:
-        """Return whether to inject a fault for this message (first matching rule wins)."""
-        if ctx.is_response and ctx.direction == "upstream_to_client":
-            # Response faults evaluated separately in proxy with response context
-            pass
+        """Return whether to inject a fault (first firing rule wins).
 
+        Every matching rule advances its counter, even if an earlier rule already
+        fired — counters stay deterministic across rule order changes that only
+        affect which rule wins.
+        """
+        first: FaultDecision | None = None
         for rule in self.config.rules:
             if not self._matches(rule, ctx):
                 continue
             key = rule.name
             self._match_counts[key] = self._match_counts.get(key, 0) + 1
             match_count = self._match_counts[key]
-            if self._should_fire(rule, match_count):
-                return FaultDecision(inject=True, rule=rule, match_count=match_count)
-        return FaultDecision(inject=False)
+            if first is None and self._should_fire(rule, match_count):
+                first = FaultDecision(inject=True, rule=rule, match_count=match_count)
+        return first or FaultDecision(inject=False)
 
     def latency_delay_ms(self, rule: FaultRule, match_count: int) -> float:
         base = float(rule.delay_ms or 0)
@@ -98,6 +113,14 @@ class FaultEngine:
         seed = rule.seed if rule.seed is not None else self.config.seed
         rng = random.Random(f"{seed}:jitter:{rule.name}:{match_count}")
         return base + rng.uniform(0, jitter)
+
+    def truncate_offset(self, rule: FaultRule, match_count: int, length: int) -> int:
+        """Seed-chosen truncation offset in ``[1, max(1, length-1)]``."""
+        if length <= 1:
+            return 1
+        seed = rule.seed if rule.seed is not None else self.config.seed
+        rng = random.Random(f"{seed}:malformed:{rule.name}:{match_count}")
+        return rng.randint(1, length - 1)
 
     @staticmethod
     def parse_client_request(msg: dict[str, Any]) -> RpcContext:
@@ -120,10 +143,13 @@ class FaultEngine:
         )
 
     @staticmethod
+    def default_phase(fault: FaultType) -> FaultPhase:
+        return DEFAULT_PHASE[fault]
+
+    @staticmethod
     def response_fault_types() -> set[FaultType]:
         return {
             FaultType.LATENCY,
-            FaultType.TIMEOUT,
             FaultType.MALFORMED_JSON,
             FaultType.DROP_AFTER_EXEC,
             FaultType.SCHEMA_DRIFT,

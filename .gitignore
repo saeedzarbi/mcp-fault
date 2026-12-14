@@ -2,6 +2,10 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 .ruff_cache/
+.mypy_cache/
+.coverage
+.coverage.*
+htmlcov/
 *.egg-info/
 dist/
 build/
@@ -9,3 +13,5 @@ build/
 venv/
 trace.jsonl
 tests/_trace_temp.jsonl
+err.txt
+out.txt

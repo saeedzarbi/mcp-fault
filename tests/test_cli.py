@@ -12,7 +12,7 @@ def test_validate_demo_policy():
 
 def test_validate_bad_file():
     rc = main(["validate", str(ROOT / "README.md")])
-    assert rc == 1
+    assert rc == 2
 
 
 def test_report_text(tmp_path, capsys):

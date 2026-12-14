@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import os
 import signal
@@ -13,10 +14,11 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
-from mcp_fault.config import FaultConfig, FaultRule, FaultType
+from mcp_fault.config import DropMode, FaultConfig, FaultPhase, FaultRule, FaultType
 from mcp_fault.fault_apply import (
     apply_response_fault,
     build_jsonrpc_error,
+    classify_upstream_result,
     malformed_json_bytes,
 )
 from mcp_fault.faults import FaultEngine, RpcContext, canonical_args_hash
@@ -26,15 +28,7 @@ from mcp_fault.transport import DEFAULT_CODEC, NdjsonFrameCodec
 DEFAULT_MAX_FRAME_BYTES = 64 * 1024 * 1024
 CHILD_EXIT_GRACE_S = 5.0
 CHILD_TERMINATE_GRACE_S = 2.0
-
-RESPONSE_FAULTS = {
-    FaultType.LATENCY,
-    FaultType.TIMEOUT,
-    FaultType.MALFORMED_JSON,
-    FaultType.DROP_AFTER_EXEC,
-    FaultType.SCHEMA_DRIFT,
-    FaultType.OVERSIZED_OUTPUT,
-}
+DISCONNECT_EXIT_CODE = 3
 
 
 class ByteReader(Protocol):
@@ -64,15 +58,26 @@ class StdioFaultProxy:
     codec: NdjsonFrameCodec = field(default_factory=lambda: DEFAULT_CODEC)
     max_frame_bytes: int = DEFAULT_MAX_FRAME_BYTES
     quiet_server_stderr: bool = False
+    append_trace: bool = False
+    seed_override: int | None = None
+    side_effect_tools: list[str] = field(default_factory=list)
+    auto_side_effect_tools: bool = False
+    argv: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
+        if self.seed_override is not None:
+            self.config.seed = self.seed_override
         self.engine = FaultEngine(config=self.config)
         self.pending: dict[Any, PendingRequest] = {}
-        self.trace = TraceWriter(self.trace_path)
+        self.trace = TraceWriter(self.trace_path, append=self.append_trace)
+        self._side_effects: set[str] = set(self.config.side_effect_tools) | set(
+            self.side_effect_tools
+        )
         self._client_write_lock: asyncio.Lock | None = None
         self._upstream_write_lock: asyncio.Lock | None = None
         self._stop: asyncio.Event | None = None
         self._exit_code = 0
+        self._disconnect_requested = False
 
     def _ensure_async_primitives(self) -> None:
         """Create loop-bound primitives once a running event loop exists."""
@@ -101,7 +106,20 @@ class StdioFaultProxy:
     ) -> int:
         self._ensure_async_primitives()
         assert self._stop is not None
-        self.trace.open()
+        policy_raw = json.dumps(
+            {
+                "version": self.config.version,
+                "seed": self.config.seed,
+                "rules": [r.name for r in self.config.rules],
+            },
+            sort_keys=True,
+        )
+        policy_sha = hashlib.sha256(policy_raw.encode()).hexdigest()
+        self.trace.open(
+            seed=self.config.seed,
+            policy_sha256=policy_sha,
+            argv=self.argv or list(sys.argv),
+        )
         proc: asyncio.subprocess.Process | None = None
         signaled = False
         try:
@@ -199,7 +217,9 @@ class StdioFaultProxy:
         finally:
             if proc is not None:
                 code = await self._ensure_child_gone(proc)
-                if not signaled:
+                if self._disconnect_requested:
+                    self._exit_code = DISCONNECT_EXIT_CODE
+                elif not signaled:
                     self._exit_code = int(code)
             self.trace.close()
         return self._exit_code
@@ -462,32 +482,68 @@ class StdioFaultProxy:
         if decision.inject and decision.rule:
             rule = decision.rule
             ft = rule.fault
+            phase = rule.phase
 
-            if ft == FaultType.JSONRPC_ERROR:
-                await self._write_client(
-                    client_writer,
-                    self.codec.encode(
-                        build_jsonrpc_error(
-                            ctx.request_id,
-                            rule.code or -32000,
-                            rule.message or "fault",
-                            rule.data,
+            if phase == FaultPhase.REQUEST:
+                if ft == FaultType.JSONRPC_ERROR:
+                    await self._write_client(
+                        client_writer,
+                        self.codec.encode(
+                            build_jsonrpc_error(
+                                ctx.request_id,
+                                rule.code or -32000,
+                                rule.message or "fault",
+                                rule.data,
+                            )
+                        ),
+                    )
+                    return
+
+                if ft == FaultType.TIMEOUT:
+                    # Never forward to upstream; wait then optionally respond.
+                    await asyncio.sleep(rule.effective_timeout_ms() / 1000.0)
+                    self.trace.write(
+                        TraceEvent.now(
+                            "upstream_to_client",
+                            jsonrpc_id=ctx.request_id,
+                            method=ctx.method,
+                            tool_name=ctx.tool_name,
+                            args_hash=args_hash,
+                            injected_fault=ft.value,
+                            fault_rule=rule.name,
+                            upstream_executed=False,
+                            event="response_timeout",
                         )
-                    ),
-                )
-                return
+                    )
+                    if rule.respond_error:
+                        await self._write_client(
+                            client_writer,
+                            self.codec.encode(
+                                build_jsonrpc_error(
+                                    ctx.request_id,
+                                    -32000,
+                                    rule.message or "injected timeout",
+                                    rule.data,
+                                )
+                            ),
+                        )
+                    return
 
-            if ft in RESPONSE_FAULTS:
+                if ft == FaultType.MALFORMED_JSON:
+                    await self._write_client(
+                        client_writer,
+                        malformed_json_bytes() + b"\n",
+                    )
+                    return
+
+                if ft == FaultType.LATENCY:
+                    delay = self.engine.latency_delay_ms(rule, decision.match_count) / 1000.0
+                    await asyncio.sleep(delay)
+                # Other request-phase faults fall through to forward after handling above.
+            else:
+                # Response-phase: defer until upstream replies.
                 deferred = rule
                 deferred_mc = decision.match_count
-            elif ft == FaultType.MALFORMED_JSON:
-                await self._write_client(client_writer, malformed_json_bytes() + b"\n")
-                return
-            elif ft == FaultType.TIMEOUT:
-                return
-            elif ft == FaultType.LATENCY:
-                delay = self.engine.latency_delay_ms(rule, decision.match_count) / 1000.0
-                await asyncio.sleep(delay)
 
         if kind == "request" and ctx.request_id is not None:
             self.pending[ctx.request_id] = PendingRequest(
@@ -587,12 +643,23 @@ class StdioFaultProxy:
             )
         )
 
+        # Auto-mark side-effect tools from tools/list annotations when enabled.
+        if (
+            self.auto_side_effect_tools
+            and pending
+            and pending.ctx.method == "tools/list"
+            and isinstance(msg.get("result"), dict)
+        ):
+            self._ingest_tools_list_side_effects(msg["result"])
+
         if pending and pending.deferred_rule:
             rule = pending.deferred_rule
             ft = rule.fault
             executed = ctx.method == "tools/call"
+            result_kind = classify_upstream_result(msg)
 
             if ft == FaultType.DROP_AFTER_EXEC:
+                mode = rule.mode or DropMode.DROP
                 self.trace.write(
                     TraceEvent.now(
                         "upstream_to_client",
@@ -604,26 +671,32 @@ class StdioFaultProxy:
                         injected_fault=ft.value,
                         fault_rule=rule.name,
                         upstream_executed=executed,
-                        event="response_dropped",
+                        event="response_dropped"
+                        if mode != DropMode.DISCONNECT
+                        else "client_disconnected",
+                        detail={"mode": mode.value, "upstream_result": result_kind},
                     )
                 )
-                return
-
-            if ft == FaultType.TIMEOUT:
-                self.trace.write(
-                    TraceEvent.now(
-                        "upstream_to_client",
-                        jsonrpc_id=req_id,
-                        method=ctx.method,
-                        tool_name=ctx.tool_name,
-                        args_hash=pending.args_hash,
-                        upstream_latency_ms=upstream_ms,
-                        injected_fault=ft.value,
-                        fault_rule=rule.name,
-                        upstream_executed=executed,
-                        event="response_timeout",
+                if mode == DropMode.ERROR:
+                    await self._write_client(
+                        client_writer,
+                        self.codec.encode(
+                            build_jsonrpc_error(
+                                req_id,
+                                rule.code or -32000,
+                                rule.message or "injected drop_after_exec error",
+                                rule.data,
+                            )
+                        ),
                     )
-                )
+                elif mode == DropMode.DISCONNECT:
+                    self._disconnect_requested = True
+                    if self._stop is not None:
+                        self._stop.set()
+                    # Close client stdout to signal disconnect.
+                    close = getattr(client_writer, "close", None)
+                    if callable(close):
+                        close()
                 return
 
             if ft == FaultType.LATENCY:
@@ -631,6 +704,10 @@ class StdioFaultProxy:
                 await asyncio.sleep(delay)
 
             if ft == FaultType.MALFORMED_JSON:
+                offset = self.engine.truncate_offset(
+                    rule, pending.deferred_match_count, len(self.codec.encode(msg))
+                )
+                broken = malformed_json_bytes(msg, truncate_at=offset)
                 self.trace.write(
                     TraceEvent.now(
                         "upstream_to_client",
@@ -643,9 +720,10 @@ class StdioFaultProxy:
                         fault_rule=rule.name,
                         upstream_executed=executed,
                         event="response_sent",
+                        detail={"upstream_result": result_kind},
                     )
                 )
-                await self._write_client(client_writer, malformed_json_bytes() + b"\n")
+                await self._write_client(client_writer, broken + b"\n")
                 return
 
             if ft in (FaultType.SCHEMA_DRIFT, FaultType.OVERSIZED_OUTPUT):
@@ -663,6 +741,7 @@ class StdioFaultProxy:
                     fault_rule=rule.name,
                     upstream_executed=executed,
                     event="response_sent",
+                    detail={"upstream_result": result_kind},
                 )
             )
             await self._write_client(client_writer, self.codec.encode(msg))
@@ -681,6 +760,36 @@ class StdioFaultProxy:
             )
         )
         await self._write_client(client_writer, self.codec.encode(msg))
+
+    def _ingest_tools_list_side_effects(self, result: dict[str, Any]) -> None:
+        tools = result.get("tools")
+        if not isinstance(tools, list):
+            return
+        auto_marked: list[str] = []
+        for tool in tools:
+            if not isinstance(tool, dict):
+                continue
+            name = tool.get("name")
+            if not isinstance(name, str) or name in self._side_effects:
+                continue
+            # Declared list always wins — skip only if already present.
+            annotations = tool.get("annotations") or {}
+            if not isinstance(annotations, dict):
+                annotations = {}
+            read_only = annotations.get("readOnlyHint")
+            idempotent = annotations.get("idempotentHint")
+            if read_only is False and idempotent is not True:
+                self._side_effects.add(name)
+                auto_marked.append(name)
+        if auto_marked:
+            self.trace.write(
+                TraceEvent.now(
+                    "upstream_to_client",
+                    method="tools/list",
+                    event="auto_side_effect_tools",
+                    detail={"tools": auto_marked},
+                )
+            )
 
 
 def classify_message(msg: dict[str, Any]) -> str:

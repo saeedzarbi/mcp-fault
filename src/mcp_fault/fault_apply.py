@@ -3,13 +3,28 @@
 from __future__ import annotations
 
 import copy
+import json
 from typing import Any
 
 from mcp_fault.config import FaultRule, FaultType
 
 
-def malformed_json_bytes() -> bytes:
-    return b'{"jsonrpc":"2.0","id":1,"resul'  # truncated
+def malformed_json_bytes(
+    response: dict[str, Any] | None = None,
+    *,
+    truncate_at: int | None = None,
+) -> bytes:
+    """Build a truncated JSON frame, preferring a real response (keeps id)."""
+    if response is None:
+        raw = b'{"jsonrpc":"2.0","id":1,"resul'
+        if truncate_at is not None:
+            return raw[: max(1, truncate_at)]
+        return raw
+    encoded = json.dumps(response, separators=(",", ":")).encode("utf-8")
+    if truncate_at is None:
+        truncate_at = max(1, len(encoded) // 2)
+    truncate_at = max(1, min(truncate_at, len(encoded) - 1 if len(encoded) > 1 else 1))
+    return encoded[:truncate_at]
 
 
 def apply_response_fault(
@@ -24,6 +39,16 @@ def apply_response_fault(
     if ft == FaultType.OVERSIZED_OUTPUT:
         return _oversized_output(rule, response)
     return response
+
+
+def classify_upstream_result(msg: dict[str, Any]) -> str:
+    """Return success | isError | error for a tools/call-style response."""
+    if "error" in msg:
+        return "error"
+    result = msg.get("result")
+    if isinstance(result, dict) and result.get("isError") is True:
+        return "isError"
+    return "success"
 
 
 def _oversized_output(rule: FaultRule, response: dict[str, Any]) -> dict[str, Any]:

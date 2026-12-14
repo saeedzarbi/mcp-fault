@@ -3,12 +3,41 @@
 from __future__ import annotations
 
 import re
+import warnings
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
 import yaml
+
+SUPPORTED_VERSIONS = frozenset({"0.1", "0.1.0", "0.2", "0.2.0"})
+DEFAULT_TIMEOUT_MS = 30_000
+
+ROOT_KNOWN_KEYS = frozenset({"version", "seed", "rules", "side_effect_tools"})
+RULE_KNOWN_KEYS = frozenset(
+    {
+        "name",
+        "fault",
+        "match",
+        "phase",
+        "on_call",
+        "every_n",
+        "probability",
+        "seed",
+        "delay_ms",
+        "jitter_ms",
+        "timeout_ms",
+        "respond_error",
+        "mode",
+        "code",
+        "message",
+        "data",
+        "size_kb",
+        "drift_mode",
+    }
+)
+MATCH_KNOWN_KEYS = frozenset({"method", "tool_name", "args_pattern"})
 
 
 class ConfigError(Exception):
@@ -25,6 +54,28 @@ class FaultType(StrEnum):
     OVERSIZED_OUTPUT = "oversized_output"
 
 
+class FaultPhase(StrEnum):
+    REQUEST = "request"
+    RESPONSE = "response"
+
+
+class DropMode(StrEnum):
+    DROP = "drop"
+    ERROR = "error"
+    DISCONNECT = "disconnect"
+
+
+DEFAULT_PHASE: dict[FaultType, FaultPhase] = {
+    FaultType.LATENCY: FaultPhase.RESPONSE,
+    FaultType.TIMEOUT: FaultPhase.REQUEST,
+    FaultType.JSONRPC_ERROR: FaultPhase.REQUEST,
+    FaultType.MALFORMED_JSON: FaultPhase.RESPONSE,
+    FaultType.DROP_AFTER_EXEC: FaultPhase.RESPONSE,
+    FaultType.SCHEMA_DRIFT: FaultPhase.RESPONSE,
+    FaultType.OVERSIZED_OUTPUT: FaultPhase.RESPONSE,
+}
+
+
 @dataclass(frozen=True)
 class MatchSpec:
     method: str | None = None
@@ -37,6 +88,7 @@ class FaultRule:
     name: str
     fault: FaultType
     match: MatchSpec = field(default_factory=MatchSpec)
+    phase: FaultPhase = FaultPhase.RESPONSE
     on_call: int | None = None
     every_n: int | None = None
     probability: float | None = None
@@ -44,11 +96,14 @@ class FaultRule:
     # fault-specific
     delay_ms: int | None = None
     jitter_ms: int | None = None
+    timeout_ms: int | None = None
+    respond_error: bool = False
+    mode: DropMode | None = None
     code: int | None = None
     message: str | None = None
     data: Any | None = None
     size_kb: int | None = None
-    drift_mode: str | None = None  # schema_drift: add_field | remove_required | rename_tool
+    drift_mode: str | None = None
 
     def __post_init__(self) -> None:
         triggers = [t for t in (self.on_call, self.every_n, self.probability) if t is not None]
@@ -64,6 +119,13 @@ class FaultRule:
             raise ConfigError(f"rule '{self.name}': probability must be in [0, 1]")
         self._validate_fault_params()
 
+    def effective_timeout_ms(self) -> int:
+        if self.timeout_ms is not None:
+            return self.timeout_ms
+        if self.delay_ms is not None:
+            return self.delay_ms
+        return DEFAULT_TIMEOUT_MS
+
     def _validate_fault_params(self) -> None:
         ft = self.fault
         if ft == FaultType.LATENCY:
@@ -71,9 +133,28 @@ class FaultRule:
                 raise ConfigError(f"rule '{self.name}': latency requires delay_ms >= 0")
             if self.jitter_ms is not None and self.jitter_ms < 0:
                 raise ConfigError(f"rule '{self.name}': jitter_ms must be >= 0")
+        elif ft == FaultType.TIMEOUT:
+            if self.timeout_ms is not None and self.timeout_ms < 0:
+                raise ConfigError(f"rule '{self.name}': timeout_ms must be >= 0")
+            if self.delay_ms is not None and self.delay_ms < 0:
+                raise ConfigError(f"rule '{self.name}': delay_ms must be >= 0")
+            if self.phase != FaultPhase.REQUEST:
+                raise ConfigError(
+                    f"rule '{self.name}': timeout only supports phase=request "
+                    f"(got {self.phase.value})"
+                )
         elif ft == FaultType.JSONRPC_ERROR:
             if self.code is None or self.message is None:
                 raise ConfigError(f"rule '{self.name}': jsonrpc_error requires code and message")
+            if self.phase != FaultPhase.REQUEST:
+                raise ConfigError(f"rule '{self.name}': jsonrpc_error only supports phase=request")
+        elif ft == FaultType.DROP_AFTER_EXEC:
+            if self.mode is None:
+                self.mode = DropMode.DROP
+            if self.phase != FaultPhase.RESPONSE:
+                raise ConfigError(
+                    f"rule '{self.name}': drop_after_exec only supports phase=response"
+                )
         elif ft == FaultType.OVERSIZED_OUTPUT:
             if self.size_kb is None or self.size_kb < 1:
                 raise ConfigError(f"rule '{self.name}': oversized_output requires size_kb >= 1")
@@ -91,11 +172,14 @@ class FaultConfig:
     version: str
     seed: int
     rules: list[FaultRule]
+    side_effect_tools: list[str] = field(default_factory=list)
+    deprecation_warnings: list[str] = field(default_factory=list)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> FaultConfig:
+        _reject_unknown(data, ROOT_KNOWN_KEYS, where="config root")
         version = data.get("version")
-        if version not in ("0.1", "0.1.0"):
+        if version not in SUPPORTED_VERSIONS:
             raise ConfigError(f"unsupported config version: {version!r}")
         seed = data.get("seed", 0)
         if not isinstance(seed, int):
@@ -103,8 +187,30 @@ class FaultConfig:
         raw_rules = data.get("rules")
         if not raw_rules or not isinstance(raw_rules, list):
             raise ConfigError("rules must be a non-empty list")
-        rules = [_parse_rule(r) for r in raw_rules]
-        return cls(version=str(version), seed=seed, rules=rules)
+
+        side_raw = data.get("side_effect_tools") or []
+        if not isinstance(side_raw, list) or not all(isinstance(x, str) for x in side_raw):
+            raise ConfigError("side_effect_tools must be a list of strings")
+
+        rules: list[FaultRule] = []
+        warnings_out: list[str] = []
+        seen_names: set[str] = set()
+        for r in raw_rules:
+            rule, warn = _parse_rule(r)
+            if rule.name in seen_names:
+                raise ConfigError(f"duplicate rule name: {rule.name!r}")
+            seen_names.add(rule.name)
+            rules.append(rule)
+            if warn:
+                warnings_out.append(warn)
+
+        return cls(
+            version=str(version),
+            seed=seed,
+            rules=rules,
+            side_effect_tools=list(side_raw),
+            deprecation_warnings=warnings_out,
+        )
 
     @classmethod
     def from_yaml_path(cls, path: str | Path) -> FaultConfig:
@@ -122,12 +228,20 @@ class FaultConfig:
         return cls.from_dict(data)
 
 
-def _parse_rule(raw: Any) -> FaultRule:
+def _reject_unknown(raw: dict[str, Any], known: frozenset[str], *, where: str) -> None:
+    unknown = sorted(set(raw) - known)
+    if unknown:
+        raise ConfigError(f"{where}: unknown key(s): {', '.join(unknown)}")
+
+
+def _parse_rule(raw: Any) -> tuple[FaultRule, str | None]:
     if not isinstance(raw, dict):
         raise ConfigError("each rule must be a mapping")
     name = raw.get("name")
     if not name or not isinstance(name, str):
         raise ConfigError("rule requires non-empty name")
+    _reject_unknown(raw, RULE_KNOWN_KEYS, where=f"rule '{name}'")
+
     fault_str = raw.get("fault")
     if not isinstance(fault_str, str):
         raise ConfigError(f"rule '{name}': unknown fault type {fault_str!r}")
@@ -139,25 +253,66 @@ def _parse_rule(raw: Any) -> FaultRule:
     match_raw = raw.get("match") or {}
     if not isinstance(match_raw, dict):
         raise ConfigError(f"rule '{name}': match must be a mapping")
+    _reject_unknown(match_raw, MATCH_KNOWN_KEYS, where=f"rule '{name}' match")
+
     args_pat = match_raw.get("args_pattern")
-    compiled = re.compile(args_pat) if args_pat else None
+    compiled: re.Pattern[str] | None = None
+    if args_pat is not None:
+        if not isinstance(args_pat, str):
+            raise ConfigError(f"rule '{name}': args_pattern must be a string")
+        try:
+            compiled = re.compile(args_pat)
+        except re.error as e:
+            raise ConfigError(f"rule '{name}': invalid args_pattern regex {args_pat!r}: {e}") from e
+
     match = MatchSpec(
         method=match_raw.get("method"),
         tool_name=match_raw.get("tool_name"),
         args_pattern=compiled,
     )
 
+    phase_raw = raw.get("phase")
+    if phase_raw is None:
+        phase = DEFAULT_PHASE[fault]
+    else:
+        try:
+            phase = FaultPhase(phase_raw)
+        except ValueError as e:
+            raise ConfigError(
+                f"rule '{name}': invalid phase {phase_raw!r} (expected request|response)"
+            ) from e
+
+    mode: DropMode | None = None
+    mode_raw = raw.get("mode")
+    if mode_raw is not None:
+        try:
+            mode = DropMode(mode_raw)
+        except ValueError as e:
+            raise ConfigError(
+                f"rule '{name}': invalid mode {mode_raw!r} (expected drop|error|disconnect)"
+            ) from e
+
+    deprecation: str | None = None
+    timeout_ms = raw.get("timeout_ms")
+    delay_ms = raw.get("delay_ms")
+    if fault == FaultType.TIMEOUT and timeout_ms is None and delay_ms is not None:
+        deprecation = f"rule '{name}': delay_ms is deprecated for timeout; use timeout_ms instead"
+
     try:
-        return FaultRule(
+        rule = FaultRule(
             name=name,
             fault=fault,
             match=match,
+            phase=phase,
             on_call=raw.get("on_call"),
             every_n=raw.get("every_n"),
             probability=raw.get("probability"),
             seed=raw.get("seed"),
-            delay_ms=raw.get("delay_ms"),
+            delay_ms=delay_ms,
             jitter_ms=raw.get("jitter_ms"),
+            timeout_ms=timeout_ms,
+            respond_error=bool(raw.get("respond_error", False)),
+            mode=mode,
             code=raw.get("code"),
             message=raw.get("message"),
             data=raw.get("data"),
@@ -169,7 +324,15 @@ def _parse_rule(raw: Any) -> FaultRule:
     except Exception as e:
         raise ConfigError(f"rule '{name}': {e}") from e
 
+    return rule, deprecation
+
 
 def validate_yaml_path(path: str | Path) -> FaultConfig:
     """Load and validate; raises ConfigError on failure."""
     return FaultConfig.from_yaml_path(path)
+
+
+def emit_deprecation_warnings(cfg: FaultConfig) -> None:
+    for msg in cfg.deprecation_warnings:
+        warnings.warn(msg, DeprecationWarning, stacklevel=2)
+        print(f"warning: {msg}", file=__import__("sys").stderr)
