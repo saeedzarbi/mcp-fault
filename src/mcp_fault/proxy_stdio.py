@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import hashlib
 import json
 import os
 import signal
@@ -79,6 +78,7 @@ class StdioFaultProxy:
         self._stop: asyncio.Event | None = None
         self._exit_code = 0
         self._disconnect_requested = False
+        self._auto_side_effect_warned = False
 
     def _ensure_async_primitives(self) -> None:
         """Create loop-bound primitives once a running event loop exists."""
@@ -107,18 +107,9 @@ class StdioFaultProxy:
     ) -> int:
         self._ensure_async_primitives()
         assert self._stop is not None
-        policy_raw = json.dumps(
-            {
-                "version": self.config.version,
-                "seed": self.config.seed,
-                "rules": [r.name for r in self.config.rules],
-            },
-            sort_keys=True,
-        )
-        policy_sha = hashlib.sha256(policy_raw.encode()).hexdigest()
         self.trace.open(
             seed=self.config.seed,
-            policy_sha256=policy_sha,
+            policy_sha256=self.config.sha256(),
             argv=self.argv or list(sys.argv),
             side_effect_tools=sorted(self._side_effects),
         )
@@ -784,21 +775,24 @@ class StdioFaultProxy:
         if not isinstance(tools, list):
             return
         auto_marked: list[str] = []
+        annotation_matches = 0
         for tool in tools:
             if not isinstance(tool, dict):
                 continue
             name = tool.get("name")
-            if not isinstance(name, str) or name in self._side_effects:
+            if not isinstance(name, str):
                 continue
-            # Declared list always wins — skip only if already present.
             annotations = tool.get("annotations") or {}
             if not isinstance(annotations, dict):
                 annotations = {}
             read_only = annotations.get("readOnlyHint")
             idempotent = annotations.get("idempotentHint")
             if read_only is False and idempotent is not True:
-                self._side_effects.add(name)
-                auto_marked.append(name)
+                annotation_matches += 1
+                # Declared list always wins — only add when newly detected.
+                if name not in self._side_effects:
+                    self._side_effects.add(name)
+                    auto_marked.append(name)
         if auto_marked:
             resolved = sorted(self._side_effects)
             self.trace.write(
@@ -808,6 +802,13 @@ class StdioFaultProxy:
                     event="auto_side_effect_tools",
                     detail={"tools": auto_marked, "side_effect_tools": resolved},
                 )
+            )
+        elif annotation_matches == 0 and not self._auto_side_effect_warned:
+            self._auto_side_effect_warned = True
+            print(
+                "warning: --auto-side-effect-tools enabled but no tools matched "
+                "(need annotations.readOnlyHint=false and idempotentHint not true)",
+                file=sys.stderr,
             )
 
 

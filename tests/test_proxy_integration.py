@@ -11,12 +11,13 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 FAKE = ROOT / "tests" / "fixtures" / "fake_mcp_server.py"
-SRC = ROOT / "src"
 
 
 def _env() -> dict[str, str]:
     env = dict(os.environ)
-    env["PYTHONPATH"] = str(SRC) + os.pathsep + env.get("PYTHONPATH", "")
+    # Prefer the editable install; avoid PYTHONPATH=src so coverage paths match
+    # and we do not trigger "module previously imported, but not measured".
+    env.pop("PYTHONPATH", None)
     # Ensure proxy CLI subprocesses record coverage (see coverage.process_startup).
     env["COVERAGE_PROCESS_START"] = str(ROOT / "pyproject.toml")
     return env

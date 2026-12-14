@@ -153,8 +153,6 @@ def main() -> int:
         print("\n--- report (naive trace, fail on duplicate) ---")
         naive_flags = [
             "--fail-on-duplicate-side-effect",
-            "--side-effect-tools",
-            "create_ticket",
             "--max-retries",
             "1",
         ]
@@ -174,8 +172,6 @@ def main() -> int:
         print("\n--- report (resilient trace, fail on duplicate) ---")
         resilient_flags = [
             "--fail-on-duplicate-side-effect",
-            "--side-effect-tools",
-            "create_ticket",
             "--max-retries",
             "1",
         ]

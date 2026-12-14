@@ -20,4 +20,9 @@
 - Stricter validation (unknown keys, duplicate names, regex errors); `validate` exits 2 on error.
 
 ### Packaging
-- Python 3.11–3.13 × ubuntu/macOS/Windows CI; ruff, mypy, pytest-cov (fail-under 80); `py.typed`.
+- Python 3.11–3.13 × ubuntu/macOS/Windows CI; ruff, mypy, pytest-cov (fail-under 85); `py.typed`.
+- PyPI trusted-publishing workflow on `v*` tags.
+
+### Fixes (pre-tag)
+- Full-policy `policy_sha256` (all rule params); demo tool annotations + auto-detect empty warning.
+- README quickstart via `demo_client.py` (no hanging stdin proxy).

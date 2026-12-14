@@ -34,11 +34,13 @@ packages = ["src/mcp_fault"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
+# Start coverage before collection so editable imports are measured.
+addopts = "--cov=mcp_fault --cov-config=pyproject.toml"
 
 [tool.coverage.run]
 parallel = true
 branch = false
-source_pkgs = ["mcp_fault"]
+source = ["src/mcp_fault"]
 omit = ["*/tests/*"]
 
 [tool.coverage.paths]
@@ -50,7 +52,7 @@ source = [
 [tool.coverage.report]
 show_missing = true
 skip_covered = false
-fail_under = 80
+fail_under = 85
 
 [tool.mypy]
 python_version = "3.11"

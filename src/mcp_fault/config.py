@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 import warnings
 from dataclasses import dataclass, field
@@ -226,6 +228,50 @@ class FaultConfig:
         if not isinstance(data, dict):
             raise ConfigError("config root must be a mapping")
         return cls.from_dict(data)
+
+    def to_canonical(self) -> dict[str, Any]:
+        """Full structural form used for policy_sha256 (all rule params included)."""
+        rules: list[dict[str, Any]] = []
+        for r in self.rules:
+            match: dict[str, Any] = {}
+            if r.match.method is not None:
+                match["method"] = r.match.method
+            if r.match.tool_name is not None:
+                match["tool_name"] = r.match.tool_name
+            if r.match.args_pattern is not None:
+                match["args_pattern"] = r.match.args_pattern.pattern
+            entry: dict[str, Any] = {
+                "name": r.name,
+                "fault": r.fault.value,
+                "match": match,
+                "phase": r.phase.value,
+                "on_call": r.on_call,
+                "every_n": r.every_n,
+                "probability": r.probability,
+                "seed": r.seed,
+                "delay_ms": r.delay_ms,
+                "jitter_ms": r.jitter_ms,
+                "timeout_ms": r.timeout_ms,
+                "respond_error": r.respond_error,
+                "mode": r.mode.value if r.mode is not None else None,
+                "code": r.code,
+                "message": r.message,
+                "data": r.data,
+                "size_kb": r.size_kb,
+                "drift_mode": r.drift_mode,
+            }
+            rules.append(entry)
+        return {
+            "version": self.version,
+            "seed": self.seed,
+            "side_effect_tools": list(self.side_effect_tools),
+            "rules": rules,
+        }
+
+    def sha256(self) -> str:
+        """SHA-256 of the full canonical policy (not just names/version/seed)."""
+        raw = json.dumps(self.to_canonical(), sort_keys=True, separators=(",", ":"), default=str)
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
 def _reject_unknown(raw: dict[str, Any], known: frozenset[str], *, where: str) -> None:

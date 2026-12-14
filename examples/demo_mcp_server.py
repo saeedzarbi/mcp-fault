@@ -29,6 +29,11 @@ def tools_list() -> dict[str, Any]:
                     "properties": {"title": {"type": "string"}},
                     "required": ["title"],
                 },
+                "annotations": {
+                    "readOnlyHint": False,
+                    "idempotentHint": False,
+                    "destructiveHint": True,
+                },
             },
             {
                 "name": "fetch_user",
@@ -38,6 +43,10 @@ def tools_list() -> dict[str, Any]:
                     "properties": {"user_id": {"type": "string"}},
                     "required": ["user_id"],
                 },
+                "annotations": {
+                    "readOnlyHint": True,
+                    "idempotentHint": True,
+                },
             },
             {
                 "name": "search_docs",
@@ -46,6 +55,10 @@ def tools_list() -> dict[str, Any]:
                     "type": "object",
                     "properties": {"query": {"type": "string"}},
                     "required": ["query"],
+                },
+                "annotations": {
+                    "readOnlyHint": True,
+                    "idempotentHint": True,
                 },
             },
         ]
