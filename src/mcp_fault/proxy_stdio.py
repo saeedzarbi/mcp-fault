@@ -109,13 +109,17 @@ class StdioFaultProxy:
             stderr_dest = (
                 asyncio.subprocess.DEVNULL if self.quiet_server_stderr else asyncio.subprocess.PIPE
             )
-            proc = await asyncio.create_subprocess_exec(
-                *self.upstream_cmd,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=stderr_dest,
-                limit=self.max_frame_bytes,
-            )
+            popen_kwargs: dict[str, Any] = {
+                "stdin": asyncio.subprocess.PIPE,
+                "stdout": asyncio.subprocess.PIPE,
+                "stderr": stderr_dest,
+                "limit": self.max_frame_bytes,
+            }
+            if sys.platform != "win32":
+                # Own session so terminate/kill can signal the whole process group
+                # (e.g. npx -> node grandchildren).
+                popen_kwargs["start_new_session"] = True
+            proc = await asyncio.create_subprocess_exec(*self.upstream_cmd, **popen_kwargs)
             assert proc.stdin and proc.stdout
 
             stderr_task: asyncio.Task[None] | None = None
@@ -144,10 +148,15 @@ class StdioFaultProxy:
                 signaled = True
                 self._exit_code = 130
             elif upstream_task in done:
-                # Child stdout EOF / child exit: stop reading client, flush, exit.
-                self._exit_code = await self._wait_child(proc, already_exiting=True)
+                # Child stdout EOF: upstream_pump already drained in-flight handlers.
+                if not client_task.done():
+                    client_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await client_task
+                self._exit_code = await self._reap_child(proc, grace=CHILD_EXIT_GRACE_S)
             elif client_task in done:
-                # Client EOF: close upstream stdin, wait for child.
+                # Client EOF: close ONLY upstream stdin, then let upstream_task drain
+                # responses until the server closes stdout or the grace period elapses.
                 if client_task.cancelled():
                     pass
                 elif (exc := client_task.exception()) is not None:
@@ -159,20 +168,34 @@ class StdioFaultProxy:
                         )
                     )
                 await self._close_upstream_stdin(proc)
-                self._exit_code = await self._wait_child(proc)
+                try:
+                    await asyncio.wait_for(
+                        asyncio.shield(upstream_task),
+                        timeout=CHILD_EXIT_GRACE_S,
+                    )
+                except TimeoutError:
+                    # Server did not finish in time; fall through to terminate.
+                    pass
+                self._exit_code = await self._reap_child(proc, grace=CHILD_TERMINATE_GRACE_S)
             else:
-                self._exit_code = await self._wait_child(proc, already_exiting=True)
+                self._exit_code = await self._reap_child(proc, grace=CHILD_EXIT_GRACE_S)
 
-            to_cancel: list[asyncio.Task[Any]] = [client_task, upstream_task, stop_waiter]
-            if stderr_task is not None:
-                to_cancel.append(stderr_task)
-            for task in to_cancel:
-                task.cancel()
-            with contextlib.suppress(asyncio.TimeoutError):
-                await asyncio.wait_for(
-                    asyncio.gather(*to_cancel, return_exceptions=True),
-                    timeout=2.0,
-                )
+            # Cancel only what is still running after drain; never cancel upstream
+            # before the client-EOF drain path above has awaited it.
+            leftovers: list[asyncio.Task[Any]] = []
+            for task in (client_task, upstream_task, stop_waiter):
+                if not task.done():
+                    task.cancel()
+                    leftovers.append(task)
+            if stderr_task is not None and not stderr_task.done():
+                stderr_task.cancel()
+                leftovers.append(stderr_task)
+            if leftovers:
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(
+                        asyncio.gather(*leftovers, return_exceptions=True),
+                        timeout=2.0,
+                    )
         finally:
             if proc is not None:
                 code = await self._ensure_child_gone(proc)
@@ -206,50 +229,41 @@ class StdioFaultProxy:
         except (TimeoutError, BrokenPipeError, ConnectionResetError, OSError):
             pass
 
-    async def _wait_child(
-        self,
-        proc: asyncio.subprocess.Process,
-        *,
-        already_exiting: bool = False,
-    ) -> int:
+    async def _reap_child(self, proc: asyncio.subprocess.Process, *, grace: float) -> int:
+        """Wait for the child to exit after pumps have finished; then escalate."""
         if proc.returncode is not None:
             return int(proc.returncode)
-        # Closing pipes helps the Windows Proactor process watcher observe exit.
         await self._close_upstream_stdin(proc)
-        self._close_pipe_reader(proc.stdout)
-        self._close_pipe_reader(proc.stderr)
-        timeout = 1.0 if already_exiting else CHILD_EXIT_GRACE_S
         try:
-            return int(await asyncio.wait_for(proc.wait(), timeout=timeout))
+            return int(await asyncio.wait_for(proc.wait(), timeout=grace))
         except TimeoutError:
             return await self._ensure_child_gone(proc)
 
-    def _close_pipe_reader(self, stream: asyncio.StreamReader | None) -> None:
-        if stream is None:
+    def _signal_process_group(self, proc: asyncio.subprocess.Process, *, fatal: bool) -> None:
+        """Terminate/kill the child; on POSIX, signal the whole process group."""
+        if proc.returncode is not None:
             return
-        transport = getattr(stream, "_transport", None)
-        if transport is not None:
-            with contextlib.suppress(Exception):
-                transport.close()
+        if sys.platform != "win32" and proc.pid is not None:
+            sig = signal.SIGKILL if fatal else signal.SIGTERM
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(proc.pid, sig)
+                return
+        with contextlib.suppress(ProcessLookupError):
+            if fatal:
+                proc.kill()
+            else:
+                proc.terminate()
 
     async def _ensure_child_gone(self, proc: asyncio.subprocess.Process) -> int:
         if proc.returncode is not None:
             return int(proc.returncode)
         await self._close_upstream_stdin(proc)
-        self._close_pipe_reader(proc.stdout)
-        self._close_pipe_reader(proc.stderr)
-        try:
-            proc.terminate()
-        except ProcessLookupError:
-            return int(proc.returncode or 0)
+        self._signal_process_group(proc, fatal=False)
         try:
             return int(await asyncio.wait_for(proc.wait(), timeout=CHILD_TERMINATE_GRACE_S))
         except TimeoutError:
-            try:
-                proc.kill()
-            except ProcessLookupError:
-                pass
-            with contextlib.suppress(asyncio.TimeoutError):
+            self._signal_process_group(proc, fatal=True)
+            with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(proc.wait(), timeout=1.0)
             return int(proc.returncode if proc.returncode is not None else 1)
 
@@ -333,8 +347,14 @@ class StdioFaultProxy:
             try:
                 upstream_stdin.write(data)
                 await asyncio.wait_for(upstream_stdin.drain(), timeout=5.0)
-            except (TimeoutError, BrokenPipeError, ConnectionResetError, OSError):
-                return
+            except (TimeoutError, BrokenPipeError, ConnectionResetError, OSError) as exc:
+                self.trace.write(
+                    TraceEvent.now(
+                        "client_to_upstream",
+                        event="write_error",
+                        detail={"error": repr(exc), "raw_len": len(data)},
+                    )
+                )
 
     async def _write_client(self, client_writer: ByteWriter, data: bytes) -> None:
         self._ensure_async_primitives()
@@ -343,8 +363,14 @@ class StdioFaultProxy:
             try:
                 await client_writer.write(data)
                 await asyncio.wait_for(client_writer.drain(), timeout=5.0)
-            except (TimeoutError, BrokenPipeError, ConnectionResetError, OSError):
-                return
+            except (TimeoutError, BrokenPipeError, ConnectionResetError, OSError) as exc:
+                self.trace.write(
+                    TraceEvent.now(
+                        "upstream_to_client",
+                        event="write_error",
+                        detail={"error": repr(exc), "raw_len": len(data)},
+                    )
+                )
 
     async def _handle_client_line(
         self,
@@ -719,10 +745,14 @@ async def _recover_oversize_line(
 
 
 async def open_client_stdin(max_frame_bytes: int = DEFAULT_MAX_FRAME_BYTES) -> ByteReader:
-    """Cancellable stdin reader: POSIX pipe transport; Windows daemon thread + queue."""
+    """Cancellable stdin reader: POSIX pipe transport; thread+queue fallback (Windows/files)."""
     if sys.platform == "win32":
-        return _WinStdinReader()
-    return await _posix_stdin_reader(max_frame_bytes)
+        return _ThreadedStdinReader()
+    try:
+        return await _posix_stdin_reader(max_frame_bytes)
+    except (ValueError, OSError):
+        # Regular files (e.g. `< req.txt`) are not supported by connect_read_pipe.
+        return _ThreadedStdinReader()
 
 
 async def _posix_stdin_reader(max_frame_bytes: int) -> asyncio.StreamReader:
@@ -733,11 +763,12 @@ async def _posix_stdin_reader(max_frame_bytes: int) -> asyncio.StreamReader:
     return reader
 
 
-class _WinStdinReader:
+class _ThreadedStdinReader:
     """Background thread reads stdin lines into an asyncio.Queue (cancellable via close()).
 
     Uses ``os.read`` on the stdin fd to avoid deadlocking with ``BufferedReader`` locks
-    if another thread tries to close stdin during shutdown.
+    if another thread tries to close stdin during shutdown. Also used on POSIX when
+    stdin is a regular file (connect_read_pipe only accepts pipes/sockets).
     """
 
     def __init__(self) -> None:

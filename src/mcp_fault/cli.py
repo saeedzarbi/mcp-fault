@@ -27,6 +27,19 @@ def _split_upstream_argv(argv: list[str]) -> tuple[list[str], list[str] | None]:
     return argv[:idx], argv[idx + 1 :]
 
 
+def _save_coverage_for_hard_exit() -> None:
+    """Persist coverage before os._exit (which skips atexit handlers)."""
+    try:
+        import coverage
+
+        cov = coverage.Coverage.current()
+        if cov is not None:
+            cov.stop()
+            cov.save()
+    except Exception:
+        pass
+
+
 def main(argv: list[str] | None = None) -> int:
     argv_full = list(argv) if argv is not None else sys.argv[1:]
     parse_argv, upstream_cmd = _split_upstream_argv(argv_full)
@@ -121,7 +134,9 @@ def main(argv: list[str] | None = None) -> int:
             return 130
         # On Windows the stdin reader daemon may still be blocked in os.read; exit
         # hard so interpreter finalization does not deadlock or clobber the code.
+        # os._exit skips atexit, so flush coverage data first when measuring.
         if sys.platform == "win32":
+            _save_coverage_for_hard_exit()
             os._exit(code)
         return code
 

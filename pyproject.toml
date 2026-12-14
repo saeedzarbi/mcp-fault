@@ -17,6 +17,8 @@ dependencies = [
 dev = [
     "pytest>=8.0",
     "pytest-asyncio>=0.24",
+    "pytest-cov>=5.0",
+    "coverage[toml]>=7.0",
     "ruff>=0.8",
 ]
 
@@ -30,6 +32,16 @@ packages = ["src/mcp_fault"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
+
+[tool.coverage.run]
+parallel = true
+branch = true
+source_pkgs = ["mcp_fault"]
+omit = ["*/tests/*"]
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = false
 
 [tool.ruff]
 target-version = "py311"

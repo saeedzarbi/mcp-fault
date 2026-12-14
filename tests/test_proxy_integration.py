@@ -17,6 +17,8 @@ SRC = ROOT / "src"
 def _env() -> dict[str, str]:
     env = dict(os.environ)
     env["PYTHONPATH"] = str(SRC) + os.pathsep + env.get("PYTHONPATH", "")
+    # Ensure proxy CLI subprocesses record coverage (see coverage.process_startup).
+    env["COVERAGE_PROCESS_START"] = str(ROOT / "pyproject.toml")
     return env
 
 
@@ -287,6 +289,21 @@ def test_latency_on_a_does_not_delay_b(tmp_path: Path):
 def test_server_stderr_visible(tmp_path: Path):
     policy = _empty_policy(tmp_path)
     marker = "UPSTREAM_STDERR_MARKER_42"
+    init = (
+        json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": {"name": "t", "version": "1"},
+                },
+            }
+        )
+        + "\n"
+    )
     proc = subprocess.Popen(
         _proxy_cmd(policy, "--stderr-message", marker),
         stdin=subprocess.PIPE,
@@ -295,22 +312,73 @@ def test_server_stderr_visible(tmp_path: Path):
         cwd=str(ROOT),
         env=_env(),
     )
-    assert proc.stdin
-    _request(
-        proc,
-        1,
-        "initialize",
-        {
-            "protocolVersion": "2024-11-05",
-            "capabilities": {},
-            "clientInfo": {"name": "t", "version": "1"},
-        },
-    )
-    # Give the child a moment to print stderr at startup.
-    time.sleep(0.3)
-    proc.stdin.close()
-    _stdout, stderr = proc.communicate(timeout=10)
+    _stdout, stderr = proc.communicate(input=init.encode(), timeout=10)
     assert marker.encode() in stderr
+
+
+def test_immediate_client_eof_delivers_response(tmp_path: Path):
+    """printf-style: one request then stdin EOF with no sleep — response must arrive."""
+    policy = _empty_policy(tmp_path)
+    payload = (
+        json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": {"name": "t", "version": "1"},
+                },
+            }
+        )
+        + "\n"
+    )
+    proc = subprocess.Popen(
+        _proxy_cmd(policy, "--exit-code", "0"),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        cwd=str(ROOT),
+        env=_env(),
+    )
+    stdout, _stderr = proc.communicate(input=payload.encode(), timeout=10)
+    assert b"fake-mcp-server" in stdout
+    assert proc.returncode == 0
+
+
+def test_stdin_from_regular_file(tmp_path: Path):
+    policy = _empty_policy(tmp_path)
+    req = tmp_path / "req.txt"
+    req.write_text(
+        json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": {"name": "t", "version": "1"},
+                },
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    with req.open("rb") as stdin_file:
+        proc = subprocess.Popen(
+            _proxy_cmd(policy, "--exit-code", "0"),
+            stdin=stdin_file,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=str(ROOT),
+            env=_env(),
+        )
+        stdout, stderr = proc.communicate(timeout=10)
+    assert b"Pipe transport is for pipes/sockets only" not in stderr
+    assert b"fake-mcp-server" in stdout
+    assert proc.returncode == 0
 
 
 def test_batch_array_input_does_not_crash(tmp_path: Path):
@@ -353,6 +421,21 @@ def test_batch_array_input_does_not_crash(tmp_path: Path):
 def test_quiet_server_stderr_drops_output(tmp_path: Path):
     policy = _empty_policy(tmp_path)
     marker = "SHOULD_BE_QUIET"
+    init = (
+        json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": {"name": "t", "version": "1"},
+                },
+            }
+        )
+        + "\n"
+    )
     cmd = [
         sys.executable,
         "-m",
@@ -375,18 +458,5 @@ def test_quiet_server_stderr_drops_output(tmp_path: Path):
         cwd=str(ROOT),
         env=_env(),
     )
-    assert proc.stdin
-    _request(
-        proc,
-        1,
-        "initialize",
-        {
-            "protocolVersion": "2024-11-05",
-            "capabilities": {},
-            "clientInfo": {"name": "t", "version": "1"},
-        },
-    )
-    time.sleep(0.3)
-    proc.stdin.close()
-    _stdout, stderr = proc.communicate(timeout=10)
+    _stdout, stderr = proc.communicate(input=init.encode(), timeout=10)
     assert marker.encode() not in stderr
